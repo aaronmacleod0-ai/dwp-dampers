@@ -173,6 +173,8 @@ h1{font-size:30px}h2{font-size:22px}
 details.adv summary{font-family:var(--mono);font-size:11.5px;letter-spacing:1px;text-transform:uppercase;cursor:pointer;padding:6px 0;color:var(--mut)}
 :focus-visible{outline:2px solid var(--bl);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+.chk{display:flex;gap:12px;align-items:flex-start;font-size:15px}.chk input{flex:none;width:22px;height:22px;margin:1px 0 0}
 </style>
 </head>
 <body>
@@ -631,7 +633,7 @@ const NAAD = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQg
    DuctworkPro Damper Inspections — offline field app
    Data: IndexedDB (jobs + photo blobs), persistent storage requested.
    =================================================================== */
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -704,6 +706,7 @@ const DB = {
   delBlob(k) { return this.run('blobs', 'readwrite', s => s.delete(k)); },
   meta(k) { return this.run('meta', 'readonly', s => s.get(k)); },
   putMeta(k, v) { return this.run('meta', 'readwrite', s => s.put(v, k)); },
+  delMeta(k) { return this.run('meta', 'readwrite', s => s.delete(k)); },
 };
 const URLS = new Map();
 async function blobURL(id) {
@@ -712,7 +715,11 @@ async function blobURL(id) {
   const b = await DB.blob(id); if (!b) return '';
   const u = URL.createObjectURL(b); URLS.set(id, u); return u;
 }
-async function storeBlob(blob) { const id = 'b_' + uid(); await DB.putBlob(id, blob); return id; }
+async function storeBlob(blob) {
+  const id = 'b_' + uid();
+  try { await DB.putBlob(id, blob); } catch (e) { if (e && (e.name === 'QuotaExceededError' || /quota/i.test(e.message))) throw new Error('phone storage is full — back up this job, then free up space on the phone'); throw e; }
+  return id;
+}
 async function dropBlob(id) { if (!id) return; await DB.delBlob(id); if (URLS.has(id)) { URL.revokeObjectURL(URLS.get(id)); URLS.delete(id); } }
 
 let persisted = false;
@@ -799,7 +806,10 @@ async function compressImage(file, max = 1600, q = 0.82) {
   const c = document.createElement('canvas'); c.width = Math.round(w0 * k); c.height = Math.round(h0 * k);
   const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(src, 0, 0, c.width, c.height);
   const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
-  return { blob, w: c.width, h: c.height };
+  if (src.close) src.close(); else if (src.src) URL.revokeObjectURL(src.src);
+  const out = { blob, w: c.width, h: c.height }; c.width = c.height = 0; // free the canvas memory now (matters on long report builds)
+  if (!blob) throw new Error('the phone ran out of memory processing a photo');
+  return out;
 }
 
 /* ---------------- router (Android back button aware) ---------------- */
@@ -832,12 +842,13 @@ function bindTop() { const b = $('#bk'); if (b) b.onclick = back; }
 async function vHome() {
   J = null;
   const jobs = (await DB.jobs()).sort((a, b) => b.updated - a.updated);
-  let est = ''; try { const e = await navigator.storage.estimate(); est = `${(e.usage / 1e6).toFixed(0)} MB used`; } catch (e) { }
+  let est = '', low = ''; try { const e = await navigator.storage.estimate(); const free = (e.quota || 0) - (e.usage || 0); est = `${MB(e.usage || 0)} used · ${MB(free)} free for the app`; if (e.quota && free < 800e6) low = `<div class="errbar"><b>Phone storage is getting low</b> — about ${MB(free)} left for photos (roughly ${Math.max(0, Math.floor(free / 1.6e6))} dampers). Back up your jobs and delete finished ones, or free space on the phone.</div>`; } catch (e) { }
   const app = $('#app');
   app.innerHTML = topbar('DUCTWORK PRO', 'Fire & smoke damper inspections', { backBtn: false }) + `
   <main class="wrap">
     ${persisted ? `<div class="okbar"><b>Storage protected.</b> Jobs and photos stay on this phone until you delete them. ${est}</div>`
       : `<div class="warnbar"><div class="grow"><b>Storage not yet protected.</b> Install the app (Chrome menu ⋮ → <i>Add to Home screen / Install app</i>) so Android keeps your photos, and back up each job at the end of the day. ${est}</div><button class="btn sm" id="persistBtn">Protect now</button></div>`}
+    ${low}
     <div class="row"><button class="btn pri grow" id="newJob">＋ New job</button><button class="btn grow" id="impBtn">Import site-app report</button><button class="btn grow" id="restBtn">Restore backup</button></div>
     <div class="sec"><b>Jobs</b><i></i></div>
     <div class="dl" id="jobs">${jobs.length ? jobs.map(jobCard).join('') : `<div class="card mut">No jobs yet. Start a new job on site, or import a report PDF / CSV from the inspection app.</div>`}</div>
@@ -874,21 +885,21 @@ function backupBanner() {
   if (!J.dampers.length || J.updated <= (J.lastBackup || 0)) return '';
   return `<div class="warnbar"><div class="grow">${J.lastBackup ? 'Changed since last backup (' + new Date(J.lastBackup).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }) + ').' : 'This job has not been backed up yet.'} Back up before you leave site.</div><button class="btn sm" data-backup>Back up job</button></div>`;
 }
-function bindBackup(root) { $$('[data-backup]', root).forEach(b => b.onclick = () => backupJob(J)); }
+function bindBackup(root) { $$('[data-backup]', root).forEach(b => b.onclick = () => backupSheet(J)); }
 function jobMenu() {
   sheet(`<h2>${esc(J.site || 'Job')}</h2><div class="acts">
-    <button class="btn pri" data-a="backup">Back up job (photos included)</button>
+    <button class="btn pri" data-a="backup">Back up job</button>
     <button class="btn" data-a="csv">Merge site-app CSV / PDF into this job</button>
     <button class="btn" data-a="dup">Duplicate job (for a revisit)</button>
     <button class="btn warn" data-a="del">Delete job</button></div>`, (el, close) => {
-    el.querySelector('[data-a=backup]').onclick = () => { close(); backupJob(J); };
+    el.querySelector('[data-a=backup]').onclick = () => { close(); backupSheet(J); };
     el.querySelector('[data-a=csv]').onclick = () => { close(); importFlow(J); };
     el.querySelector('[data-a=dup]').onclick = async () => { close(); const c = await cloneJob(J); go('job', { id: c.id, tab: 'details' }); };
     el.querySelector('[data-a=del]').onclick = async () => {
       close();
       if (!(await ask('Delete this job?', `${esc(J.site)} and all ${J.dampers.length} dampers and photos will be removed from this phone. Back it up first if you need it.`, 'Delete job', true))) return;
       for (const id of jobBlobIds(J)) await dropBlob(id);
-      await DB.delJob(J.id); J = null; stack.length = 0; go('home');
+      await DB.delJob(J.id); await DB.delMeta('bk:' + J.id); J = null; stack.length = 0; go('home');
     };
   });
 }
@@ -1218,95 +1229,103 @@ async function tSign(w) {
 }
 
 /* ---------------- REPORT TAB ---------------- */
+const capList = (a, n = 20) => a.length > n ? a.slice(0, n).join(', ') + ` and ${a.length - n} more` : a.join(', ');
 function checks() {
   const out = [], dups = dupSet(J);
   if (!J.dampers.length) out.push(['e', 'No dampers in this job yet.']);
   for (const k of dups) out.push(['e', `Asset number ${k} is used for more than one damper — renumber one of them.`]);
-  const nores = J.dampers.filter(d => !d.result); if (nores.length) out.push(['e', `No result set for ${nores.map(d => d.asset).join(', ')}.`]);
-  const odd = J.dampers.filter(d => !/^[A-Z]+-?\d+[A-Z]?$/i.test(String(d.asset || '').replace(/\s/g, ''))); if (odd.length) out.push(['w', `Unusual asset numbers: ${odd.map(d => d.asset || '(blank)').join(', ')} — use FD-TBC if the number is unknown.`]);
-  const miss = J.dampers.filter(d => d.result && rolesFor(d).filter(r => r !== 'access').some(r => !d.photos[r])); if (miss.length) out.push(['w', `Photos missing on ${miss.map(d => d.asset).join(', ')}.`]);
-  const norec = J.dampers.filter(d => d.result && d.result !== 'Passed' && !NORM(d.recommendation)); if (norec.length) out.push(['w', `No recommended action for ${norec.map(d => d.asset).join(', ')}.`]);
-  if (J.plans.length) { const np = J.dampers.filter(d => !d.pin); if (np.length) out.push(['w', `Not on the location plan: ${np.map(d => d.asset).join(', ')}.`]); }
+  const nores = J.dampers.filter(d => !d.result); if (nores.length) out.push(['e', `No result set for ${capList(nores.map(d => d.asset))}.`]);
+  const odd = J.dampers.filter(d => !/^[A-Z]+-?\d+[A-Z]?$/i.test(String(d.asset || '').replace(/\s/g, ''))); if (odd.length) out.push(['w', `Unusual asset numbers: ${capList(odd.map(d => d.asset || '(blank)'))} — use FD-TBC if the number is unknown.`]);
+  const miss = J.dampers.filter(d => d.result && rolesFor(d).filter(r => r !== 'access').some(r => !d.photos[r])); if (miss.length) out.push(['w', `Photos missing on ${capList(miss.map(d => d.asset))}.`]);
+  const norec = J.dampers.filter(d => d.result && d.result !== 'Passed' && !NORM(d.recommendation)); if (norec.length) out.push(['w', `No recommended action for ${capList(norec.map(d => d.asset))}.`]);
+  if (J.plans.length) { const np = J.dampers.filter(d => !d.pin); if (np.length) out.push(['w', `Not on the location plan: ${capList(np.map(d => d.asset))}.`]); }
   if (!J.client || !J.site) out.push(['w', 'Customer name or site name is blank (Details tab).']);
   if (/^NHS$/i.test(NORM(J.client))) out.push(['w', 'Customer name is just “NHS” — use the trust’s full name.']);
   if (!J.signature) out.push(['w', 'No signature on the completion sheet (Sign-off tab).']);
   if (!out.length) out.push(['o', 'Everything checks out.']);
   return out;
 }
-let lastReport = null;
+/* Big jobs are split into volumes so each PDF can be built on a phone and emailed.
+   Volumes follow the order the dampers were tested (normally floor by floor). */
+const VOL_SINGLE = 130;
+function volumesFor(J) {
+  const ds = J.dampers, per = J.volSize === 'one' ? 1e9 : +(J.volSize || 0) || (ds.length > VOL_SINGLE ? 100 : 1e9);
+  if (ds.length <= per) return [ds.map(d => d.id)];
+  const n = Math.ceil(ds.length / per), size = Math.ceil(ds.length / n), out = [];
+  for (let i = 0; i < ds.length; i += size) out.push(ds.slice(i, i + size).map(d => d.id));
+  return out;
+}
+const REPORTS = new Map(); // jobId -> [{blob,name}] for this session
+function reportName(J, v, of) { return `Fire_Damper_Report_${safeName(J.site) || 'Site'}${J.ref ? '_' + safeName(J.ref) : ''}${of > 1 ? `_Vol${v}of${of}` : ''}.pdf`; }
 function tReport(w) {
   const ck = checks(), errs = ck.filter(c => c[0] === 'e').length;
+  const vols = volumesFor(J), byId = new Map(J.dampers.map(d => [d.id, d]));
+  const vl = vols.map((ids, i) => ({ n: i + 1, ids, first: byId.get(ids[0]).asset, last: byId.get(ids[ids.length - 1]).asset }));
+  const made = REPORTS.get(J.id) || [];
+  const cur = J.volSize || 'auto';
   w.innerHTML = backupBanner() + `<div class="sec"><b>Checks</b><i></i></div><div class="card">${ck.map(([t, m]) => `<div class="ck"><i class="${t}"></i><span>${esc(m)}</span></div>`).join('')}</div>
-    <div class="sec"><b>Options</b><i></i></div><div class="card" style="display:flex;flex-direction:column;gap:10px">
-    <label class="row"><input type="checkbox" id="tidy" ${J.tidy !== false ? 'checked' : ''} style="width:22px;height:22px"> <span>Tidy recommendation wording (spelling, full stops, correct damper numbers)</span></label>
-    <label class="row"><input type="checkbox" id="trInc2" ${J.tracker.include ? 'checked' : ''} style="width:22px;height:22px"> <span>Include client remedial tracker pages</span></label></div>
-    <button class="btn pri" id="gen" style="min-height:56px;font-size:13px">${errs ? 'Create report anyway (fix red items first if you can)' : 'Create PDF report'}</button>
+    <div class="sec"><b>Options</b><i></i></div><div class="card" style="display:flex;flex-direction:column;gap:12px">
+    <label class="chk"><input type="checkbox" id="tidy" ${J.tidy !== false ? 'checked' : ''} style="width:22px;height:22px"> <span>Tidy recommendation wording (spelling, full stops, correct damper numbers)</span></label>
+    <label class="chk"><input type="checkbox" id="trInc2" ${J.tracker.include ? 'checked' : ''} style="width:22px;height:22px"> <span>Include client remedial tracker pages</span></label>
+    <label class="f"><span>Split into volumes</span><select id="volSize">
+      ${[['auto', 'Automatic (recommended)'], ['50', 'About 50 dampers per volume'], ['75', 'About 75 dampers per volume'], ['100', 'About 100 dampers per volume'], ['150', 'About 150 dampers per volume'], ['one', 'Always one file']].map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    <div class="mut small" style="margin-top:-6px">Automatic: one file up to ${VOL_SINGLE} dampers, then volumes of about 100.</div>
+    ${J.volSize === 'one' && J.dampers.length > 150 ? `<div class="warnbar">${J.dampers.length} dampers in one file may be too big for the phone to build, and too big to email. Use volumes.</div>` : ''}
+    <label class="f"><span>Photo size in the PDF</span><select id="pq">
+      ${[['std', 'Standard (recommended)'], ['small', 'Smaller file, for email']].map(([v, l]) => `<option value="${v}" ${(J.photoSize || 'std') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+    <div class="sec"><b>${vl.length > 1 ? `Report — ${vl.length} volumes` : 'Report'}</b><i></i></div>
+    ${vl.length > 1 ? `<div class="mut small">Each volume is a complete report (cover, site summary, plan, damper pages, schedule, tracker and sign-off) for its own dampers. The cover lists every volume.</div>` : ''}
+    <button class="btn pri" id="gen" style="min-height:56px;font-size:13px">${errs ? 'Create report anyway (fix red items first if you can)' : vl.length > 1 ? `Create all ${vl.length} volumes` : 'Create PDF report'}</button>
     <div id="genOut"></div>
+    <div class="dl" id="vols">${vl.map(v => volRow(v, vl.length, made[v.n - 1])).join('')}</div>
     <div class="sec"><b>Backup</b><i></i></div><div class="card row"><span class="grow small">${J.lastBackup ? 'Last backup ' + new Date(J.lastBackup).toLocaleString('en-GB') : 'Not backed up yet'}.</span><button class="btn sm" data-backup>Back up job</button></div>`;
-  $('#tidy').onchange = e => { J.tidy = e.target.checked; touch(); };
-  $('#trInc2').onchange = e => { J.tracker.include = e.target.checked; touch(); };
-  $('#gen').onclick = async () => {
+  $('#tidy').onchange = e => { J.tidy = e.target.checked; touch(); REPORTS.delete(J.id); };
+  $('#trInc2').onchange = e => { J.tracker.include = e.target.checked; touch(); REPORTS.delete(J.id); };
+  $('#volSize').onchange = e => { J.volSize = e.target.value; touch(); REPORTS.delete(J.id); tReport(w); };
+  $('#pq').onchange = e => { J.photoSize = e.target.value; touch(); REPORTS.delete(J.id); };
+  const build = async list => {
     const out = $('#genOut'); out.innerHTML = `<div class="card"><div class="prog"><i id="pg"></i></div><div class="small mut" id="pgt" style="margin-top:6px">Preparing…</div></div>`;
-    $('#gen').disabled = true;
+    $$('#gen,[data-mk]').forEach(b => b.disabled = true);
+    const arr = REPORTS.get(J.id) || []; REPORTS.set(J.id, arr);
     try {
       if (!J.issued) { J.issued = stamp().slice(0, 16); touch(); }
       await flush();
-      const blob = await buildReport(J, (f, t) => { $('#pg').style.width = Math.round(f * 100) + '%'; $('#pgt').textContent = t; });
-      const name = `Fire_Damper_Report_${(J.site || 'Site').replace(/[^A-Za-z0-9]+/g, '_')}_${(J.ref || '').replace(/[^A-Za-z0-9]+/g, '')}.pdf`.replace(/_\.pdf$/, '.pdf');
-      lastReport = { blob, name };
-      out.innerHTML = `<div class="okbar"><b>Report ready</b> — ${(blob.size / 1e6).toFixed(1)} MB</div><div class="row" style="margin-top:8px"><button class="btn pri grow" id="rOpen">Open</button><button class="btn grow" id="rShare">Share / email</button><button class="btn grow" id="rDl">Download</button></div>`;
-      $('#rOpen').onclick = () => { const u = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = u; a.target = '_blank'; a.rel = 'noopener'; a.click(); };
-      $('#rDl').onclick = () => download(blob, name);
-      $('#rShare').onclick = () => shareFile(blob, name, `Fire damper report – ${J.site}`);
-    } catch (e) { console.error(e); out.innerHTML = `<div class="errbar">Report failed: ${esc(e.message)}</div>`; }
-    $('#gen').disabled = false;
+      const small = J.photoSize === 'small';
+      for (const v of list) {
+        const lab = vl.length > 1 ? `Volume ${v.n} of ${vl.length} — ` : '';
+        const blob = await buildReport(J, (f, t) => { $('#pg').style.width = Math.round(f * 100) + '%'; $('#pgt').textContent = lab + t; },
+          { ids: vl.length > 1 ? new Set(v.ids) : null, vol: v.n, vols: vl.length, volList: vl, photoPx: small ? 720 : 1000, photoQ: small ? 0.72 : 0.8 });
+        arr[v.n - 1] = { blob, name: reportName(J, v.n, vl.length) };
+        const row = $(`#vol${v.n}`); if (row) row.outerHTML = volRow(v, vl.length, arr[v.n - 1]);
+        bindVols();
+        await sleep(300); // let the phone tidy memory between volumes
+      }
+      const tot = arr.reduce((s, r) => s + (r ? r.blob.size : 0), 0);
+      out.innerHTML = `<div class="okbar"><b>${vl.length > 1 ? `${arr.filter(Boolean).length} of ${vl.length} volumes ready` : 'Report ready'}</b> — ${MB(tot)}</div>` + (vl.length > 1 && arr.filter(Boolean).length > 1 ? `<button class="btn" id="shAll" style="margin-top:8px;width:100%">Share / save all volumes</button>` : '');
+      const sa = $('#shAll'); if (sa) sa.onclick = () => deliverFiles(arr.filter(Boolean).map(r => new File([r.blob], r.name, { type: 'application/pdf' })), `Fire damper report – ${J.site}`, 'report');
+    } catch (e) { console.error(e); out.innerHTML = `<div class="errbar">Report failed: ${esc(e.message || String(e))}${vl.length === 1 && J.dampers.length > 80 ? ' — try splitting into volumes (Options above).' : ' — try “Smaller file” photos or smaller volumes.'}</div>`; }
+    $$('#gen,[data-mk]').forEach(b => b.disabled = false);
   };
+  function bindVols() {
+    $$('[data-mk]').forEach(b => b.onclick = () => build([vl[+b.dataset.mk - 1]]));
+    $$('[data-op]').forEach(b => b.onclick = () => { const r = REPORTS.get(J.id)[+b.dataset.op - 1]; const u = URL.createObjectURL(r.blob); const a = document.createElement('a'); a.href = u; a.target = '_blank'; a.rel = 'noopener'; a.click(); });
+    $$('[data-sh]').forEach(b => b.onclick = () => { const r = REPORTS.get(J.id)[+b.dataset.sh - 1]; shareFile(r.blob, r.name, `Fire damper report – ${J.site}`); });
+    $$('[data-dl]').forEach(b => b.onclick = () => { const r = REPORTS.get(J.id)[+b.dataset.dl - 1]; download(r.blob, r.name); });
+  }
+  $('#gen').onclick = () => build(vl);
+  bindVols();
   bindBackup(w);
+}
+function volRow(v, of, r) {
+  const t = of > 1 ? `Volume ${v.n} · ${esc(v.first)} – ${esc(v.last)} · ${v.ids.length} dampers` : `${v.ids.length} dampers`;
+  if (!r) return of > 1 ? `<div class="card row" id="vol${v.n}"><span class="grow small"><b>${t}</b></span><button class="btn sm" data-mk="${v.n}">Create</button></div>` : `<div id="vol${v.n}"></div>`;
+  return `<div class="card" id="vol${v.n}"><div class="small"><b>${t}</b> · ${MB(r.blob.size)} ✓</div><div class="row" style="margin-top:8px"><button class="btn sm pri grow" data-op="${v.n}">Open</button><button class="btn sm grow" data-sh="${v.n}">Share / email</button><button class="btn sm grow" data-dl="${v.n}">Download</button>${of > 1 ? `<button class="btn sm" data-mk="${v.n}">Redo</button>` : ''}</div></div>`;
 }
 function download(blob, name) { const u = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); }
 async function shareFile(blob, name, title) {
   const file = new File([blob], name, { type: blob.type || 'application/octet-stream' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
   download(blob, name); toast('Saved to Downloads'); return true;
-}
-
-/* ---------------- BACKUP / RESTORE ---------------- */
-async function backupJob(j) {
-  await flush();
-  toast('Packing backup…', 8000);
-  const ids = jobBlobIds(j), parts = [`{"app":"dwp-damper","v":1,"saved":${Date.now()},"job":${JSON.stringify(j)},"blobs":{`];
-  let first = true;
-  for (const id of ids) {
-    const b = await DB.blob(id); if (!b) continue;
-    const data = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
-    parts.push((first ? '' : ',') + JSON.stringify(id) + ':' + JSON.stringify(data)); first = false;
-  }
-  parts.push('}}');
-  const blob = new Blob(parts, { type: 'application/json' });
-  const name = `DWP_Backup_${(j.site || 'Job').replace(/[^A-Za-z0-9]+/g, '_')}_${(j.ref || '').replace(/[^A-Za-z0-9]+/g, '')}_${new Date().toISOString().slice(0, 10)}.json`;
-  const ok = await shareFile(blob, name, `Backup – ${j.site}`);
-  if (ok) { j.lastBackup = Date.now() + 1; if (J && J.id === j.id) { J.lastBackup = j.lastBackup; dirty = true; await flush(); } else await DB.putJob(j); toast(`Backup created (${(blob.size / 1e6).toFixed(1)} MB) — keep it in Drive or email`, 3500); render(); }
-}
-async function restoreFlow() {
-  const files = await pickFiles({ accept: '.json,application/json' }); if (!files.length) return;
-  toast('Restoring…', 8000);
-  try {
-    const o = JSON.parse(await files[0].text());
-    if (o.app !== 'dwp-damper' || !o.job) throw new Error('This is not a DuctworkPro damper backup');
-    const existing = await DB.job(o.job.id);
-    let job = o.job;
-    if (existing) {
-      const keep = await ask('This job is already on this phone', `The phone copy was last changed ${new Date(existing.updated).toLocaleString('en-GB')}; the backup is from ${new Date(o.saved).toLocaleString('en-GB')}.`, 'Restore as a separate copy');
-      if (!keep) return;
-      job = JSON.parse(JSON.stringify(job)); job.id = 'j_' + uid(); job.site = (job.site || 'Job') + ' (restored)';
-    }
-    const map = {};
-    for (const [id, data] of Object.entries(o.blobs || {})) { const b = await (await fetch(data)).blob(); const nid = existing ? 'b_' + uid() : id; await DB.putBlob(nid, b); map[id] = nid; }
-    const re = p => { if (p && p.id) p.id = map[p.id] || p.id; };
-    job.dampers.forEach(d => Object.values(d.photos || {}).forEach(re)); job.plans.forEach(p => p.img = map[p.img] || p.img); re(job.signature); re(job.naad);
-    job.lastBackup = Date.now(); job.updated = Date.now() - 1;
-    await DB.putJob(job); await askPersist(); toast('Job restored'); go('job', { id: job.id, tab: 'dampers' });
-  } catch (e) { toast('Restore failed: ' + e.message, 5000); }
 }
 
 /* ---------------- boot ---------------- */
@@ -1325,6 +1344,278 @@ async function loadFonts() {
 }
 function b64buf(b) { const s = atob(b), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; }
 document.addEventListener('DOMContentLoaded', boot);
+</script>
+<script>'use strict';
+/* ===================================================================
+   Backups in parts.
+   Each backup is a .zip (stored, not compressed — photos are already JPEG) holding
+   backup.json (the WHOLE job as it is now) plus only the photos that were not in an
+   earlier part of the same chain. A "full" backup starts a new chain.
+   Files are capped at BK_MAX so nothing has to be held in memory at once: the zip is a
+   Blob made of references to the photos already on disk.
+   Restore: pick every part at once (or in several goes) — photos are pooled, the newest
+   part supplies the job, gaps and damaged photos are reported, never silently dropped.
+   =================================================================== */
+const BK_MAX = 250e6;
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+class ZipW {
+  constructor() { this.parts = []; this.cd = []; this.off = 0; const d = new Date(); this.tm = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1); this.dt = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(); }
+  add(name, data, crc, size) {
+    const nm = new TextEncoder().encode(name), h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, this.tm, true); h.setUint16(12, this.dt, true); h.setUint32(14, crc, true); h.setUint32(18, size, true); h.setUint32(22, size, true);
+    h.setUint16(26, nm.length, true); h.setUint16(28, 0, true);
+    this.parts.push(h.buffer, nm, data); this.cd.push({ nm, crc, size, off: this.off }); this.off += 30 + nm.length + size;
+  }
+  addText(name, s) { const u = new TextEncoder().encode(s); this.add(name, u, crc32(u), u.length); }
+  finish() {
+    let cdSize = 0; const cdParts = [];
+    for (const e of this.cd) {
+      const h = new DataView(new ArrayBuffer(46));
+      h.setUint32(0, 0x02014b50, true); h.setUint16(4, 20, true); h.setUint16(6, 20, true); h.setUint16(8, 0x0800, true); h.setUint16(10, 0, true);
+      h.setUint16(12, this.tm, true); h.setUint16(14, this.dt, true); h.setUint32(16, e.crc, true); h.setUint32(20, e.size, true); h.setUint32(24, e.size, true);
+      h.setUint16(28, e.nm.length, true); h.setUint32(42, e.off, true);
+      cdParts.push(h.buffer, e.nm); cdSize += 46 + e.nm.length;
+    }
+    const z = new DataView(new ArrayBuffer(22));
+    z.setUint32(0, 0x06054b50, true); z.setUint16(8, this.cd.length, true); z.setUint16(10, this.cd.length, true); z.setUint32(12, cdSize, true); z.setUint32(16, this.off, true);
+    return new Blob([...this.parts, ...cdParts, z.buffer], { type: 'application/zip' });
+  }
+}
+async function readZip(file) {
+  const tl = Math.min(file.size, 65557), tail = new DataView(await file.slice(file.size - tl).arrayBuffer());
+  let p = -1; for (let i = tl - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { p = i; break; }
+  if (p < 0) throw new Error(`${file.name} is not a zip file (or it is incomplete — was the download finished?)`);
+  const n = tail.getUint16(p + 10, true), cdSize = tail.getUint32(p + 12, true), cdOff = tail.getUint32(p + 16, true);
+  if (cdOff + cdSize > file.size) throw new Error(`${file.name} is cut short — download it again`);
+  const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer()), dec = new TextDecoder(), out = new Map();
+  let q = 0;
+  for (let i = 0; i < n; i++) {
+    if (cd.getUint32(q, true) !== 0x02014b50) throw new Error(`${file.name} is damaged`);
+    const method = cd.getUint16(q + 10, true), crc = cd.getUint32(q + 16, true), size = cd.getUint32(q + 20, true), nl = cd.getUint16(q + 28, true), xl = cd.getUint16(q + 30, true), cl = cd.getUint16(q + 32, true), lho = cd.getUint32(q + 42, true);
+    const name = dec.decode(new Uint8Array(cd.buffer, q + 46, nl));
+    out.set(name, { method, crc, size, lho }); q += 46 + nl + xl + cl;
+  }
+  const get = async name => {
+    const e = out.get(name); if (!e) return null;
+    if (e.method !== 0) throw new Error(`${file.name} was re-compressed by another app — use the original file`);
+    const lh = new DataView(await file.slice(e.lho, e.lho + 30).arrayBuffer());
+    if (lh.getUint32(0, true) !== 0x04034b50) throw new Error(`${file.name} is damaged`);
+    const start = e.lho + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+    return { blob: file.slice(start, start + e.size), crc: e.crc, size: e.size };
+  };
+  return { names: [...out.keys()], get };
+}
+
+/* ---- backup state per job (kept in the meta store, not in the job) ---- */
+async function bkState(jobId) { return (await DB.meta('bk:' + jobId)) || null; }
+async function bkPending(j) {
+  const st = await bkState(j.id), have = new Set(st ? st.ids : []);
+  let n = 0, bytes = 0, total = 0, tbytes = 0;
+  for (const id of jobBlobIds(j)) { const b = await DB.blob(id); if (!b) continue; total++; tbytes += b.size; if (!have.has(id)) { n++; bytes += b.size; } }
+  return { st, n, bytes, total, tbytes };
+}
+const MB = b => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : Math.max(0.1, b / 1e6).toFixed(b < 1e7 ? 1 : 0) + ' MB';
+const safeName = s => String(s || '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '');
+
+async function backupSheet(j) {
+  await flush();
+  const p = await bkPending(j), st = p.st;
+  const log = st && st.log ? st.log.slice(-4).reverse() : [];
+  const changed = !st || p.n || j.updated > (j.lastBackup || 0);
+  sheet(`<h2>Back up ${esc(j.site || 'job')}</h2>
+    <div class="mut small">${st ? `Backup set started ${new Date(st.started).toLocaleDateString('en-GB')} · ${st.parts - st.base + 1} part${st.parts - st.base ? 's' : ''} so far (Part ${pad(st.base)}–${pad(st.parts)}).` : 'No backup yet — the first one includes every photo.'}
+    ${p.total} photos on the phone for this job (${MB(p.tbytes)}).</div>
+    ${log.length ? `<div class="card small" style="padding:10px">${log.map(l => `<div>Part ${pad(l.part)}${l.full ? ' (full)' : ''} · ${new Date(l.at).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' })} · ${l.photos} photos · ${MB(l.bytes)}</div>`).join('')}</div>` : ''}
+    <div class="acts">
+      ${st ? `<button class="btn pri" data-a="inc" ${changed ? '' : 'disabled'}>${changed ? `Back up changes — ${p.n} new photo${p.n === 1 ? '' : 's'} (${MB(p.bytes)})` : 'Nothing new since the last backup'}</button>` : ''}
+      <button class="btn ${st ? '' : 'pri'}" data-a="full">Full backup — all ${p.total} photos (${MB(p.tbytes)})${p.tbytes > BK_MAX ? `, ${Math.ceil(p.tbytes / BK_MAX)} files` : ''}</button>
+      <button class="btn" data-a="x">Cancel</button></div>
+    <div class="mut small">Save the file(s) to one Google Drive folder for this job and <b>keep every part</b> — to restore, select all the parts together. A full backup starts a new set; older parts are then not needed.</div>`, (el, close) => {
+    const inc = el.querySelector('[data-a=inc]'); if (inc) inc.onclick = () => { close(); backupJob(j, false); };
+    el.querySelector('[data-a=full]').onclick = () => { close(); backupJob(j, true); };
+    el.querySelector('[data-a=x]').onclick = close;
+  });
+}
+
+function progSheet(title) {
+  let el; const close = sheet(`<h2>${esc(title)}</h2><div class="prog"><i id="bkp"></i></div><div class="small mut" id="bkt">Starting…</div>`, e => el = e);
+  return { set(f, t) { $('#bkp', el).style.width = Math.round(f * 100) + '%'; $('#bkt', el).textContent = t; }, close };
+}
+
+async function backupJob(j, full) {
+  await flush();
+  let st = await bkState(j.id); if (!st) full = true;
+  const pg = progSheet(full ? 'Full backup' : 'Backing up changes');
+  try {
+    const all = jobBlobIds(j), have = new Set(full ? [] : st.ids), todo = all.filter(id => !have.has(id));
+    const chain = full ? 'c_' + uid() : st.chain, base = full ? (st ? st.parts + 1 : 1) : st.base;
+    let part = st ? st.parts : 0;
+    const files = []; let z = null, zbytes = 0, zids = [], types = {};
+    const start = () => { z = new ZipW(); zbytes = 0; zids = []; types = {}; part++; };
+    const end = () => {
+      const man = { app: 'dwp-damper', v: 2, saved: Date.now(), chain, part, base, full: full && part === base, jobId: j.id, site: j.site, ref: j.ref, ids: zids, types, all, job: j };
+      z.addText('backup.json', JSON.stringify(man));
+      z.addText('README.txt', `DuctworkPro Damper Inspections backup\r\nSite: ${j.site}\r\nPart ${pad(part)} (set started at part ${pad(base)})\r\nSaved ${new Date().toLocaleString('en-GB')}\r\nPhotos in this part: ${zids.length}\r\n\r\nTo restore: open the app, Restore backup, and select ALL the part files of this job together.\r\n`);
+      const nm = `DWP_Backup_${safeName(j.site) || 'Job'}${j.ref ? '_' + safeName(j.ref) : ''}_Part${pad(part)}${man.full ? '_FULL' : ''}_${new Date().toISOString().slice(0, 10)}.zip`;
+      files.push({ file: new File([z.finish()], nm, { type: 'application/zip' }), ids: zids.slice(), bytes: zbytes });
+    };
+    start();
+    let done = 0, missing = 0;
+    for (const id of todo) {
+      const b = await DB.blob(id); done++;
+      if (!b) { missing++; continue; }
+      if (zids.length && zbytes + b.size > BK_MAX) { end(); start(); }
+      const crc = crc32(new Uint8Array(await b.arrayBuffer()));
+      const ext = /png/.test(b.type) ? 'png' : 'jpg';
+      z.add(`photos/${id}.${ext}`, b, crc, b.size); zids.push(id); types[id] = b.type || 'image/jpeg'; zbytes += b.size;
+      if (done % 10 === 0) { pg.set(done / Math.max(todo.length, 1), `Packing photo ${done} of ${todo.length}`); await sleep(0); }
+    }
+    end();
+    pg.set(1, `Ready: ${files.length} file${files.length > 1 ? 's' : ''}, ${MB(files.reduce((s, f) => s + f.file.size, 0))}`);
+    pg.close();
+    const ok = await deliverFiles(files.map(f => f.file), `Backup – ${j.site}`, 'backup');
+    if (!ok) { toast('Backup not saved — nothing was shared or downloaded'); return; }
+    const ids = full ? [] : st.ids.slice(); for (const f of files) ids.push(...f.ids);
+    const log = (full || !st ? [] : st.log || []).concat(files.map((f, i) => ({ part: part - files.length + 1 + i, at: Date.now(), photos: f.ids.length, bytes: f.file.size, full: full && i === 0 })));
+    st = { chain, base, parts: part, ids: [...new Set(ids)], started: full || !st ? Date.now() : st.started, log };
+    await DB.putMeta('bk:' + j.id, st);
+    j.lastBackup = Date.now() + 1;
+    if (J && J.id === j.id) { J.lastBackup = j.lastBackup; dirty = true; await flush(); } else await DB.putJob(j);
+    toast(`Backed up: Part ${pad(part - files.length + 1)}${files.length > 1 ? '–' + pad(part) : ''}${missing ? ` (${missing} photo${missing > 1 ? 's' : ''} were already missing on this phone)` : ''}`, 4000);
+    render();
+  } catch (e) { console.error(e); pg.close(); toast('Backup failed: ' + e.message, 6000); }
+}
+
+/* share several files (Drive / WhatsApp / email) or download them */
+async function deliverFiles(files, title, what) {
+  if (navigator.canShare && navigator.canShare({ files })) {
+    const go = await new Promise(res => sheet(`<h2>Save the ${what}</h2><div class="mut small">${files.map(f => `${esc(f.name)} · ${MB(f.size)}`).join('<br>')}</div><div class="acts"><button class="btn pri" data-a="s">Share to Drive / email / WhatsApp</button><button class="btn" data-a="d">Download to this phone</button><button class="btn" data-a="x">Cancel</button></div>`,
+      (el, close) => { el.querySelector('[data-a=s]').onclick = () => { close(); res('s'); }; el.querySelector('[data-a=d]').onclick = () => { close(); res('d'); }; el.querySelector('[data-a=x]').onclick = () => { close(); res(''); }; }));
+    if (!go) return false;
+    if (go === 's') { try { await navigator.share({ files, title }); return true; } catch (e) { if (e.name === 'AbortError') return false; toast('Sharing failed — downloading instead'); } }
+  }
+  for (const f of files) { download(f, f.name); await sleep(600); }
+  toast(files.length > 1 ? `${files.length} files saved to Downloads` : 'Saved to Downloads', 3000);
+  return true;
+}
+
+/* ---------------- RESTORE ---------------- */
+async function restoreFlow() {
+  const files = await pickFiles({ accept: '.zip,.json,application/zip,application/json,application/octet-stream', multiple: true }); if (!files.length) return;
+  const legacy = files.filter(f => /\.json$/i.test(f.name)), zips = files.filter(f => !/\.json$/i.test(f.name));
+  for (const f of legacy) await restoreLegacy(f);
+  if (!zips.length) return;
+  const pg = progSheet('Reading backup files');
+  const sets = new Map(), bad = [];
+  try {
+    for (let i = 0; i < zips.length; i++) {
+      pg.set(i / zips.length, `Checking ${zips[i].name}`);
+      try {
+        const z = await readZip(zips[i]); const m = await z.get('backup.json');
+        if (!m) throw new Error(`${zips[i].name} is not a DuctworkPro backup`);
+        const man = JSON.parse(await m.blob.text());
+        if (man.app !== 'dwp-damper' || !man.job) throw new Error(`${zips[i].name} is not a DuctworkPro backup`);
+        const key = man.jobId + '|' + man.chain;
+        if (!sets.has(key)) sets.set(key, []);
+        sets.get(key).push({ man, z, file: zips[i] });
+      } catch (e) { bad.push(e.message); }
+    }
+  } finally { pg.close(); }
+  if (bad.length) await ask('Some files could not be used', bad.map(esc).join('<br>'), 'Carry on');
+  for (const parts of sets.values()) await restoreSet(parts);
+}
+
+async function restoreSet(parts) {
+  parts.sort((a, b) => a.man.part - b.man.part || a.man.saved - b.man.saved);
+  const seen = new Map(); parts.forEach(p => seen.set(p.man.part, p)); parts = [...seen.values()];
+  const latest = parts[parts.length - 1].man, base = latest.base;
+  const nums = new Set(parts.map(p => p.man.part)), gaps = [];
+  for (let n = base; n <= latest.part; n++) if (!nums.has(n)) gaps.push(n);
+  const existing = await DB.job(latest.jobId);
+  const where = new Map(); // blob id -> part
+  for (const p of parts) for (const id of p.man.ids) where.set(id, p);
+  const need = [...new Set(latest.all)];
+  const onPhone = new Set();
+  if (existing) for (const id of jobBlobIds(existing)) if (await DB.blob(id)) onPhone.add(id);
+  const absent = need.filter(id => !where.has(id) && !onPhone.has(id));
+  const sel = [...nums].sort((a, b) => a - b).map(pad).join(', ');
+  let body = `<b>${esc(latest.site || 'Job')}</b> · ${latest.job.dampers.length} dampers · ${need.length} photos<br>Parts selected: ${sel}. Newest is Part ${pad(latest.part)}, saved ${new Date(latest.saved).toLocaleString('en-GB')}.`;
+  if (gaps.length) body += `<br><span style="color:var(--red)"><b>Part ${gaps.map(pad).join(', ')} not selected.</b></span>`;
+  if (absent.length) body += `<br><span style="color:var(--red)">${absent.length} photo${absent.length > 1 ? 's are' : ' is'} not in the files you picked${gaps.length ? ' — they are probably in the missing part(s)' : ''}. Cancel and pick all the parts, or carry on without ${absent.length > 1 ? 'them' : 'it'}.</span>`;
+  else body += `<br>All photos are present.`;
+  let mode = 'new';
+  if (existing) {
+    body += `<br><br>This job is already on this phone (last changed ${new Date(existing.updated).toLocaleString('en-GB')}).${existing.updated > latest.saved + 5000 ? ' <b>The phone copy is newer than this backup.</b>' : ''}`;
+    mode = await new Promise(res => sheet(`<h2>Restore backup</h2><div class="mut small">${body}</div><div class="acts"><button class="btn" data-a="copy">Restore as a separate copy</button><button class="btn warn" data-a="rep">Replace the phone copy</button><button class="btn" data-a="x">Cancel</button></div>`,
+      (el, close) => { ['copy', 'rep', 'x'].forEach(a => el.querySelector(`[data-a=${a}]`).onclick = () => { close(); res(a); }); }));
+    if (mode === 'x') return;
+  } else if (!(await ask('Restore backup', body, absent.length ? 'Restore without the missing photos' : 'Restore'))) return;
+
+  // space check
+  let bytes = 0; for (const id of need) { const p = where.get(id); if (p && !(mode !== 'copy' && onPhone.has(id))) { const e = await p.z.get(`photos/${id}.${/png/.test(p.man.types[id] || '') ? 'png' : 'jpg'}`); if (e) bytes += e.size; } }
+  try { const e = await navigator.storage.estimate(); if (e.quota && e.quota - e.usage < bytes * 1.1 + 50e6) { if (!(await ask('Not enough space', `This restore needs about ${MB(bytes)} but only ${MB(e.quota - e.usage)} is free for the app. Free up space on the phone first.`, 'Try anyway', true))) return; } } catch (e) { }
+
+  const pg = progSheet('Restoring ' + (latest.site || 'job'));
+  const map = {}, damaged = [], lost = new Set(absent);
+  try {
+    const copy = mode === 'copy';
+    let k = 0; const todo = need.filter(id => where.has(id) && (copy || !onPhone.has(id)));
+    for (const id of todo) {
+      k++;
+      const p = where.get(id), e = await p.z.get(`photos/${id}.${/png/.test(p.man.types[id] || '') ? 'png' : 'jpg'}`);
+      if (!e) { lost.add(id); continue; }
+      const buf = await e.blob.arrayBuffer();
+      if (crc32(new Uint8Array(buf)) !== e.crc) { damaged.push(id); lost.add(id); continue; }
+      const nid = copy ? 'b_' + uid() : id;
+      await DB.putBlob(nid, new Blob([buf], { type: p.man.types[id] || 'image/jpeg' })); map[id] = nid;
+      if (k % 8 === 0) { pg.set(k / todo.length, `Photo ${k} of ${todo.length}`); await sleep(0); }
+    }
+    if (copy) for (const id of need) if (!map[id] && onPhone.has(id) && !lost.has(id)) { const b = await DB.blob(id); const nid = 'b_' + uid(); await DB.putBlob(nid, b); map[id] = nid; }
+    pg.set(1, 'Saving job');
+    const job = JSON.parse(JSON.stringify(latest.job));
+    if (copy) { job.id = 'j_' + uid(); job.site = (job.site || 'Job') + ' (restored)'; }
+    const gone = [];
+    const fix = (holder, key, label) => { const ref = holder[key]; if (!ref) return; const id = typeof ref === 'string' ? ref : ref.id; if (lost.has(id)) { gone.push(label); if (typeof ref === 'string') holder[key] = null; else delete holder[key]; return; } if (map[id]) { if (typeof ref === 'string') holder[key] = map[id]; else ref.id = map[id]; } };
+    job.dampers.forEach(d => Object.keys(d.photos || {}).forEach(r => fix(d.photos, r, `${d.asset} ${(ROLES.find(x => x[0] === r) || [, r])[1].toLowerCase()}`)));
+    job.plans = job.plans.filter(pl => { fix(pl, 'img', 'plan ' + pl.name); return !!pl.img; });
+    fix(job, 'signature', 'signature'); fix(job, 'naad', 'NAAD logo');
+    // keep the job's real edit time; a separate copy is a new job that has not been backed up yet
+    if (copy) { job.updated = Date.now(); job.lastBackup = 0; } else { job.updated = latest.job.updated || latest.saved; job.lastBackup = Math.max(job.updated, latest.saved) + 1; }
+    if (mode === 'rep') { const keep = new Set(jobBlobIds(job)); for (const id of jobBlobIds(existing)) if (!keep.has(id)) await dropBlob(id); }
+    await DB.putJob(job);
+    if (!copy) await DB.putMeta('bk:' + job.id, { chain: latest.chain, base, parts: latest.part, ids: need.filter(id => !lost.has(id)), started: (parts.find(p => p.man.part === base) || parts[0]).man.saved, log: parts.map(p => ({ part: p.man.part, at: p.man.saved, photos: p.man.ids.length, bytes: p.file.size, full: p.man.full })) });
+    if (J && J.id === job.id) J = null;
+    pg.close(); await askPersist();
+    if (gone.length || damaged.length) await ask('Restored — with gaps', `${gone.length} photo${gone.length === 1 ? '' : 's'} could not be restored${damaged.length ? ` (${damaged.length} damaged in the file)` : ''}:<br>${gone.slice(0, 40).map(esc).join(', ')}${gone.length > 40 ? '…' : ''}<br><br>Restore again with the missing part selected to add them.`, 'OK');
+    else toast(`Restored ${job.dampers.length} dampers and ${need.length} photos`, 3500);
+    stack.length = 1; go('job', { id: job.id, tab: 'dampers' });
+  } catch (e) { console.error(e); pg.close(); toast('Restore failed: ' + (e.name === 'QuotaExceededError' ? 'phone storage is full' : e.message), 6000); }
+}
+
+/* version-1 backups (single .json file) */
+async function restoreLegacy(file) {
+  toast('Restoring…', 8000);
+  try {
+    const o = JSON.parse(await file.text());
+    if (o.app !== 'dwp-damper' || !o.job) throw new Error('This is not a DuctworkPro damper backup');
+    const existing = await DB.job(o.job.id);
+    let job = o.job;
+    if (existing) {
+      const keep = await ask('This job is already on this phone', `The phone copy was last changed ${new Date(existing.updated).toLocaleString('en-GB')}; the backup is from ${new Date(o.saved).toLocaleString('en-GB')}.`, 'Restore as a separate copy');
+      if (!keep) return;
+      job = JSON.parse(JSON.stringify(job)); job.id = 'j_' + uid(); job.site = (job.site || 'Job') + ' (restored)';
+    }
+    const map = {};
+    for (const [id, data] of Object.entries(o.blobs || {})) { const b = await (await fetch(data)).blob(); const nid = existing ? 'b_' + uid() : id; await DB.putBlob(nid, b); map[id] = nid; }
+    const re = p => { if (p && p.id) p.id = map[p.id] || p.id; };
+    job.dampers.forEach(d => Object.values(d.photos || {}).forEach(re)); job.plans.forEach(p => p.img = map[p.img] || p.img); re(job.signature); re(job.naad);
+    job.lastBackup = Date.now(); job.updated = Date.now() - 1;
+    await DB.putJob(job); await askPersist(); toast('Job restored'); stack.length = 1; go('job', { id: job.id, tab: 'dampers' });
+  } catch (e) { toast('Restore failed: ' + e.message, 5000); }
+}
 </script>
 <script>'use strict';
 /* ===================================================================
@@ -1655,22 +1946,28 @@ function tidyRec(t, asset) {
   return t;
 }
 
-async function buildReport(job, prog) {
+async function buildReport(job, prog, opt = {}) {
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ unit: 'pt', format: 'a4', compress: true });
   for (const k of ['BCX', 'BCB', 'BR', 'BS', 'MO', 'MOM']) { doc.addFileToVFS(k + '.ttf', FONTS[k]); doc.addFont(k + '.ttf', k, 'normal'); }
   const M = 28; let W = 595.28, H = 841.89;
   const PW = 595.28, PH = 841.89;
-  const D = job.dampers.slice();
-  for (const d of D) { d._rec = job.tidy !== false ? tidyRec(d.recommendation, d.asset) : NORM(d.recommendation); d._st = d.result || 'Passed with Issues'; }
-  const N = D.length;
-  const st = {}; STATUSES.forEach(s => st[s] = 0); D.forEach(d => st[d._st]++);
-  const ct = { Low: 0, Medium: 0, High: 0 }; D.forEach(d => { if (ct[d.contamination] != null) ct[d.contamination]++; });
-  const TESTED = D.filter(d => !UNTESTED(d._st));
+  // ALL = every damper on the job (site-wide figures); D = the dampers in this file (one volume of a big job)
+  const ALL = job.dampers.map(d => ({ ...d }));
+  for (const d of ALL) { d._rec = job.tidy !== false ? tidyRec(d.recommendation, d.asset) : NORM(d.recommendation); d._st = d.result || 'Passed with Issues'; }
+  const D = opt.ids ? ALL.filter(d => opt.ids.has(d.id)) : ALL;
+  const IDX = new Map(ALL.map((d, i) => [d.id, i + 1]));
+  const VOL = opt.vols > 1 ? { n: opt.vol, of: opt.vols, list: opt.volList || [] } : null;
+  const PX = opt.photoPx || 1000, PQ = opt.photoQ || 0.8;
+  const N = ALL.length;
+  const st = {}; STATUSES.forEach(s => st[s] = 0); ALL.forEach(d => st[d._st]++);
+  const stV = {}; STATUSES.forEach(s => stV[s] = 0); D.forEach(d => stV[d._st]++);
+  const ct = { Low: 0, Medium: 0, High: 0 }; ALL.forEach(d => { if (ct[d.contamination] != null) ct[d.contamination]++; });
+  const TESTED = ALL.filter(d => !UNTESTED(d._st));
   const NEXT = job.nextDue || plusYear(job.completed);
   const issued = job.issued || stamp().slice(0, 16);
   const JOBX = { client: job.client, caddr: job.caddr, site: job.site, saddr: job.saddr, ref: job.ref, completed: job.completed, pm: job.pm, tech: job.tech, issued };
-  const srt = L => L.slice().sort(acmp).join(', ');
+  const srt = L => { L = L.slice().sort(acmp); return L.length > 14 ? L.slice(0, 12).join(', ') + ` and ${L.length - 12} more — see the remedial schedule` : L.join(', '); };
   let PAGE_TOTAL = 0;
 
   /* ---- primitives ---- */
@@ -1703,7 +2000,7 @@ async function buildReport(job, prog) {
   const footer = n => {
     line(M, H - 29.89, W - M, H - 29.89, C.HAIR, .6);
     spaced(M, H - 17.89, 'DUCTWORK PRO LTD  ·  272 BATH STREET, GLASGOW G2 4JR  ·  0330 043 6499  ·  INFO@DUCTWORKPRO.CO.UK', 'MO', 5.6, C.MUT, .5);
-    spaced(W - M, H - 17.89, `PAGE ${pad(n)} / ${pad(PAGE_TOTAL)}`, 'MOM', 6, C.INK, .8, 'r');
+    spaced(W - M, H - 17.89, `${VOL ? `VOL ${VOL.n} OF ${VOL.of}  ·  ` : ''}PAGE ${pad(n)} / ${pad(PAGE_TOTAL)}`, 'MOM', 6, C.INK, .8, 'r');
   };
   const section = (x, top, w, title) => {
     const tw = sw(title, 'BCB', 9.5) + title.length * .9;
@@ -1712,13 +2009,12 @@ async function buildReport(job, prog) {
     return top + 26;
   };
   const pageTitle = (kicker, title, top = 78) => { spaced(M, top, kicker, 'MOM', 7, C.CY, 1.4); text(title, M, top + 26, 'BCX', 26, C.INK); return top + 44; };
-  const imgCache = new Map();
-  async function photoData(p) {
-    if (!p) return null; if (imgCache.has(p.id)) return imgCache.get(p.id);
+  // photos are scaled for the page (a 1000px photo is ~400 dpi at the size printed) — keeps volumes small enough to build on a phone and email
+  async function photoData(p, keep) {
+    if (!p) return null;
     let b = await DB.blob(p.id); if (!b) return null; let w = p.w, h = p.h;
-    if (Math.max(w, h) > 1300) { const r = await compressImage(b, 1200, 0.84); b = r.blob; w = r.w; h = r.h; }
-    const v = { data: new Uint8Array(await b.arrayBuffer()), w, h, fmt: /png/.test(b.type) ? 'PNG' : 'JPEG', alias: p.id };
-    imgCache.set(p.id, v); return v;
+    if (!keep && (!w || Math.max(w, h) > PX * 1.08)) { const r = await compressImage(b, PX, PQ); b = r.blob; w = r.w; h = r.h; }
+    return { data: new Uint8Array(await b.arrayBuffer()), w, h, fmt: /png/.test(b.type) ? 'PNG' : 'JPEG', alias: p.id };
   }
   async function photo(p, x, top, s, tag, h) {
     h = h || s; rect(x, top, s, h, C.PALE);
@@ -1750,6 +2046,7 @@ async function buildReport(job, prog) {
     text('FIRE & SMOKE DAMPER', M + 4, 262, 'BCX', 50, C.WHITE); text('INSPECTION REPORT', M + 4, 310, 'BCX', 50, C.WHITE);
     let sub = [JOBX.site, JOBX.client].filter(Boolean).join('  ·  '), fs = 13; while (sw(sub, 'BR', fs) > W - 2 * M - 12 && fs > 8) fs -= .5;
     text(sub, M + 6, 340, 'BR', fs, '#D1D5DB');
+    if (VOL) { const a = D[0] ? D[0].asset : '', b = D.length ? D[D.length - 1].asset : ''; spaced(M + 6, 362, `VOLUME ${VOL.n} OF ${VOL.of}  ·  DAMPERS ${a} – ${b}  ·  ${D.length} OF ${N}`, 'MOM', 7.6, C.LI, 1.2); }
     let xs = M + 6;
     for (const [l, v] of [['JOB REF', JOBX.ref], ['COMPLETED', String(JOBX.completed).slice(0, 10)], ['REPORT ISSUED', String(JOBX.issued).slice(0, 10)], ['NEXT TEST DUE', NEXT]]) {
       spaced(xs, 384, l, 'MO', 6, C.G9C, 1.1); text(v || '—', xs, 400, 'BS', 12, C.WHITE); xs += 128;
@@ -1768,6 +2065,7 @@ async function buildReport(job, prog) {
     const tiles = [['DAMPERS INSPECTED', N, C.BLK], ['PASSED', st['Passed'], C.LI], ['PASSED WITH ISSUES', st['Passed with Issues'], C.OR], ['FAILED', st['Failed'], C.RED], ['NO ACCESS', st['No Access'] + st['Unable to Locate'], C.GRY]];
     const tw = (W - 2 * M - 4 * 8) / 5;
     tiles.forEach(([l, v, col], i) => { const x = M + i * (tw + 8); rect(x, top, tw, 58, C.PALE); rect(x, top, tw, 4, col); text(v, x + 9, top + 38, 'BCX', 28, C.INK); spaced(x + 9, top + 50, l, 'MO', 5.6, C.MUT, .6); });
+    if (VOL) { const l = 'THIS REPORT IS IN ' + VOL.of + ' VOLUMES:  ' + VOL.list.map(v => `VOL ${v.n} ${v.first}–${v.last}`).join('  ·  '); const ls = wrapT(l, 'MO', 6, W - 2 * M); font('MO', 6, C.INK); ls.slice(0, 3).forEach((x, i) => doc.text(x, M, top + 76 + i * 9)); }
     doc.addImage(NAAD, 'JPEG', M, 812 - 34, 85, 34, 'naad');
     ['DUCTWORK PRO LTD  ·  272 BATH STREET, GLASGOW G2 4JR', 'INFO@DUCTWORKPRO.CO.UK  ·  0330 043 6499', 'COPYRIGHT © 2023 NAADUK. ALL RIGHTS RESERVED.'].forEach((l, j) => spaced(W - M, 788 + j * 10, l, 'MO', 6.2, C.MUT, .6, 'r'));
   }
@@ -1850,14 +2148,14 @@ async function buildReport(job, prog) {
     const pl = (n, one, many) => n === 1 ? one : many;
     const tek = TESTED.filter(d => /tek/i.test(d.installed || '') || /tek screws/i.test(d._rec)).map(d => d.asset);
     const flush = TESTED.filter(d => /flush/i.test(d.installed || '')).length;
-    const breach = D.filter(d => d.breach === 'Yes').map(d => d.asset);
-    const outside = D.filter(d => /outside of the compartment/i.test(d._rec)).map(d => d.asset);
-    const curtain = D.filter(d => /curtain/i.test(d._rec) && /compliant/i.test(d._rec)).map(d => d.asset);
+    const breach = ALL.filter(d => d.breach === 'Yes').map(d => d.asset);
+    const outside = ALL.filter(d => /outside of the compartment/i.test(d._rec)).map(d => d.asset);
+    const curtain = ALL.filter(d => /curtain/i.test(d._rec) && /compliant/i.test(d._rec)).map(d => d.asset);
     const closed = TESTED.filter(d => d.closed === 'Yes').length;
-    const nt = D.filter(d => UNTESTED(d._st)).map(d => d.asset);
-    const access = D.filter(d => d.accessIssue && d.accessIssue !== 'None').map(d => d.asset);
+    const nt = ALL.filter(d => UNTESTED(d._st)).map(d => d.asset);
+    const access = ALL.filter(d => d.accessIssue && d.accessIssue !== 'None').map(d => d.asset);
     const rows = [[`${closed} / ${TESTED.length}`, 'dampers tested closed successfully on drop test']];
-    if (st['Failed']) rows.push([String(st['Failed']), pl(st['Failed'], 'damper failed', 'dampers failed') + ` (${srt(D.filter(d => d._st === 'Failed').map(d => d.asset))})`]);
+    if (st['Failed']) rows.push([String(st['Failed']), pl(st['Failed'], 'damper failed', 'dampers failed') + ` (${srt(ALL.filter(d => d._st === 'Failed').map(d => d.asset))})`]);
     if (nt.length) rows.push([String(nt.length), `${pl(nt.length, 'damper', 'dampers')} not tested — no access or not located (${srt(nt)})`]);
     if (outside.length) rows.push([String(outside.length), `${pl(outside.length, 'damper sits', 'dampers sit')} outside the fire compartment — compartment requires extending (${srt(outside)})`]);
     if (curtain.length) rows.push([String(curtain.length), `${pl(curtain.length, 'damper', 'dampers')} housed in a non-compliant fire curtain — replace with a compliant curtain and the appropriate damper (${srt(curtain)})`]);
@@ -1878,10 +2176,10 @@ async function buildReport(job, prog) {
     top = section(M, top + 10, W - 2 * M, 'KEY FINDINGS');
     for (const [num, t] of findings()) {
       const h = para(t, 0, 0, W - 2 * M - 86, { lead: 13, dry: true }), rh = Math.max(h, 26) + 12;
-      rect(M, top, W - 2 * M, rh, C.PALE); text(num, M + 12, top + rh / 2 + 7.5, 'BCX', 22, C.INK);
+      rect(M, top, W - 2 * M, rh, C.PALE); { let f = 22; while (sw(num, 'BCX', f) > 66 && f > 11) f -= .5; text(num, M + 12, top + rh / 2 + f * .34, 'BCX', f, C.INK); }
       para(t, M + 84, top + rh / 2 - h / 2, W - 2 * M - 86, { lead: 13 }); top += rh + 5;
     }
-    para('Key findings are compiled directly from the individual damper records that follow.', M, top + 4, W - 2 * M, { s: 7.8, lead: 11, col: C.MUT });
+    para(VOL ? `Key findings cover the whole site — all ${N} damper records across the ${VOL.of} volumes.` : 'Key findings are compiled directly from the individual damper records that follow.', M, top + 4, W - 2 * M, { s: 7.8, lead: 11, col: C.MUT });
   }
 
   /* ---- location plan pages ---- */
@@ -1894,8 +2192,8 @@ async function buildReport(job, prog) {
     const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(src, sx, sy, sw_, sh, 0, 0, c.width, c.height);
     const id = x.getImageData(0, 0, c.width, c.height), a = id.data;
     for (let i = 0; i < a.length; i += 4) { const L = 255 - (255 - (.299 * a[i] + .587 * a[i + 1] + .114 * a[i + 2])) * .62; a[i] = a[i + 1] = a[i + 2] = L; }
-    x.putImageData(id, 0, 0);
-    return c.toDataURL('image/jpeg', 0.86);
+    x.putImageData(id, 0, 0); if (src.close) src.close();
+    const u = c.toDataURL('image/jpeg', 0.86); c.width = c.height = 0; return u;
   }
   async function pPlan(n, k, pageOf) {
     const pl = PLANS[k], here = D.filter(d => planOf[d.id] === pl.id);
@@ -1970,7 +2268,7 @@ async function buildReport(job, prog) {
   async function pDamper(n, d, idx, planPage) {
     header(); footer(n);
     if (planPage) { const lw = spaced(W - M, 126, 'VIEW ON LOCATION PLAN  ›', 'MOM', 6.2, C.BL, 1, 'r'); doc.link(W - M - lw - 2, 119, lw + 2, 11, { pageNumber: planPage }); }
-    spaced(M, 76, `DAMPER ${pad(idx)} OF ${N}  ·  TESTED ${d.dateTested || '—'}`, 'MOM', 6.8, C.CY, 1.2);
+    spaced(M, 76, `DAMPER ${pad(IDX.get(d.id))} OF ${N}  ·  TESTED ${d.dateTested || '—'}`, 'MOM', 6.8, C.CY, 1.2);
     let hfs = 36; while (sw(d.asset, 'BCX', hfs) > W - 2 * M - 190 && hfs > 14) hfs--;
     text(d.asset, M - 1, 108, 'BCX', hfs, C.INK);
     para(d.location || '', M, 114, 340, { s: 10.5, lead: 13.5, col: C.L374 });
@@ -2025,7 +2323,7 @@ async function buildReport(job, prog) {
   function drawSchedule(n, rows, first, pageOf, dry) {
     if (!dry) { header(); footer(n); }
     let top = 78 + 44;
-    if (!dry) top = pageTitle(first ? 'REMEDIAL SCHEDULE' : 'REMEDIAL SCHEDULE (CONTINUED)', 'Dampers requiring action');
+    if (!dry) top = pageTitle((first ? 'REMEDIAL SCHEDULE' : 'REMEDIAL SCHEDULE (CONTINUED)') + (VOL ? `  ·  VOLUME ${VOL.n} OF ${VOL.of}` : ''), 'Dampers requiring action');
     const cw = [52, 150, W - 2 * M - 236, 34];
     if (!dry) { rect(M, top, W - 2 * M, 18, C.BLK); let x = M; ['ASSET', 'LOCATION OF DAMPER', 'RECOMMENDED ACTION', 'PAGE'].forEach((t, i) => { spaced(x + 6, top + 12, t, 'MOM', 6.2, C.WHITE, 1); x += cw[i]; }); }
     top += 18; let out = [];
@@ -2053,7 +2351,7 @@ async function buildReport(job, prog) {
     top = section(M, top + 18, W - 2 * M, 'OTHER CATEGORIES');
     const cats = [['FAILED', C.RED, 'Failed'], ['NO ACCESS – UNTESTED', C.GRY, 'No Access'], ['UNABLE TO LOCATE', C.GRL, 'Unable to Locate'], ['PASSED', C.LI, 'Passed']], w = (W - 2 * M - 24) / 4;
     cats.forEach(([t, col, s], i) => {
-      const x = M + i * (w + 8), c_ = st[s]; rect(x, top, w, 50, C.PALE); rect(x, top, w, 4, col); spaced(x + 8, top + 20, t, 'MOM', 5.8, C.INK, .6);
+      const x = M + i * (w + 8), c_ = stV[s]; rect(x, top, w, 50, C.PALE); rect(x, top, w, 4, col); spaced(x + 8, top + 20, t, 'MOM', 5.8, C.INK, .6);
       text(!c_ ? 'None recorded' : s === 'Passed' ? `${c_} — no action needed` : `${c_} — listed above`, x + 8, top + 38, 'BS', 9, c_ ? C.INK : C.MUT);
     });
   }
@@ -2077,7 +2375,7 @@ async function buildReport(job, prog) {
   function drawTracker(n, rows, first, pageOf, dry) {
     if (!dry) { header(); footer(n); }
     let top = 74 + 44;
-    if (!dry) { top = pageTitle('REMEDIAL TRACKER' + (first ? '' : ' (CONTINUED)'), `${job.site || 'Site'} — damper action tracker`, 74); spaced(W - M, 96, 'TAP A ROW TO OPEN THE DAMPER RECORD', 'MOM', 6.2, C.BL, 1, 'r'); }
+    if (!dry) { top = pageTitle('REMEDIAL TRACKER' + (first ? '' : ' (CONTINUED)') + (VOL ? `  ·  VOLUME ${VOL.n} OF ${VOL.of}` : ''), `${job.site || 'Site'} — damper action tracker`, 74); spaced(W - M, 96, 'TAP A ROW TO OPEN THE DAMPER RECORD', 'MOM', 6.2, C.BL, 1, 'r'); }
     if (first) {
       if (!dry) {
         const all = trackRows, tiles = [['DAMPERS', all.length, C.BLK], ['RED · HIGH', all.filter(r => r.rag === 'Red').length, C.RED], ['AMBER · MEDIUM', all.filter(r => r.rag === 'Amber').length, C.OR], ['GREEN · LOW', all.filter(r => r.rag === 'Green').length, C.LI], ['ACTION REQUIRED', all.filter(r => r.status === 'Action Required').length, C.BLK], ['COMPLETE', all.filter(r => r.status === 'Complete').length, C.LI]];
@@ -2129,7 +2427,7 @@ async function buildReport(job, prog) {
     let top = pageTitle('SIGN-OFF', 'Completion report sheet');
     [['Customer present', job.customerPresent || '—'], ['Name', job.signName || job.tech || '—'], ['Date', job.signDate || job.completed || '—']].forEach(([k, v], i) => { if (i % 2 === 0) rect(M, top, W - 2 * M, 22, C.PALE); spaced(M + 8, top + 14, k.toUpperCase(), 'MO', 6.4, C.MUT, 1); text(v, M + 150, top + 15, 'BS', 10.5, C.INK); top += 22; });
     const sh = 120; spaced(M + 8, top + 16, 'SIGNATURE', 'MO', 6.4, C.MUT, 1); box(M + 150, top + 8, 220, sh, C.HAIR, .7);
-    if (job.signature) { const im = await photoData({ ...job.signature }); if (im) { const k = Math.min(210 / im.w, (sh - 10) / im.h); doc.addImage(im.data, 'PNG', M + 150 + (220 - im.w * k) / 2, top + 8 + (sh - im.h * k) / 2, im.w * k, im.h * k, 'sig'); } }
+    if (job.signature) { const im = await photoData({ ...job.signature }, true); if (im) { const k = Math.min(210 / im.w, (sh - 10) / im.h); doc.addImage(im.data, 'PNG', M + 150 + (220 - im.w * k) / 2, top + 8 + (sh - im.h * k) / 2, im.w * k, im.h * k, 'sig'); } }
     top += sh + 16; line(M, top, W - M, top, C.BLK, 1.2);
     top = section(M, top + 24, W - 2 * M, 'COMPLIANCE & COMPETENCY');
     for (const t of ['Compliance and competency are paramount when selecting a contractor. As the building owner / responsible person for these premises, your selection of our company demonstrates that you have shown due diligence in your duty of care.', 'All fire dampers within this report have been drop tested/inspected in accordance with BS 9999:2017 and the Regulatory Reform (Fire Safety) Order 2005.']) top += para(t, M, top, W - 2 * M) + 8;
@@ -2182,7 +2480,7 @@ async function buildReport(job, prog) {
     else if (kind === 'tracker') { if (a[1]) doc.outline.add(null, 'Remedial tracker', { pageNumber: n }); drawTracker(n, a[0], a[1], pageOf, false); }
     else if (kind === 'complete') { doc.outline.add(null, 'Completion & sign-off', { pageNumber: n }); await pComplete(n); }
   }
-  doc.setProperties({ title: `Fire & Smoke Damper Inspection Report — ${job.site} — ${job.ref}`, author: 'DuctworkPro Ltd', subject: 'Fire & smoke damper inspection', creator: 'DuctworkPro Damper Inspections ' + APP_VERSION });
+  doc.setProperties({ title: `Fire & Smoke Damper Inspection Report — ${job.site} — ${job.ref}${VOL ? ` — Volume ${VOL.n} of ${VOL.of}` : ''}`, author: 'DuctworkPro Ltd', subject: 'Fire & smoke damper inspection', creator: 'DuctworkPro Damper Inspections ' + APP_VERSION });
   prog && prog(1, 'Finishing PDF');
   await sleep(0);
   return doc.output('blob');
